@@ -1,272 +1,52 @@
 /*
- * hslice.c - Hephaestus Organ 1 Zero-Noise Structural AST Code Slicer (`hslice`)
+ * hslice.c - Hephaestus Organ 1 Zero-Noise Structural Code Slicer (`hslice`)
  *
- * Architectural Core:
- *   1. Runtime-Loaded Tree-Sitter CST Slicer (`dlopen` on Linux/macOS, zero build-time deps)
- *      with automatic fallback to a zero-dependency C11 stateful comment/string/indent lexer.
- *   2. Shared `hsym` mmap Trigram + Compact Interned Pool Index (`hslice_common.h`) with
- *      deterministic lazy `mtime_ns` + file-size + FNV-1a freshness auto-refresh.
- *   3. Exact Symbol Slicing (`hslice <sym>`), Stack-Trace Line Zoom (`hslice <file>:<line>`),
- *      Exact Span Slicing (`hslice <file>:<start>-<end>`), Structural Skeleton (`hslice -s`),
- *      1-Shot Symbol + Bounded Callers (`hslice -x <sym> [dir]`), and Shareable Token-Savings
- *      Audit Receipt (`hslice --audit [dir] [--json]`).
+ *   1. Declarations of C/C++, TypeScript/JavaScript, Python, Rust, Go, shell and Lean come from the
+ *      scanners in scan.h, the same ones `hfind` builds the index with. Java and Kotlin use a line lexer.
+ *   2. Shared `hsym` mmap trigram index (`hslice_common.h`) with lazy freshness from `mtime_ns`,
+ *      file size and an FNV-1a hash.
+ *   3. Exact symbol slicing (`hslice <sym>`), stack-trace line zoom (`hslice <file>:<line>`), exact
+ *      spans (`hslice <file>:<start>-<end>`), skeleton (`hslice -s`), symbol + bounded callers
+ *      (`hslice -x <sym> [dir]`) and the token-savings receipt (`hslice --audit [dir] [--json]`).
  *
- * Build: cc -std=c11 -O3 -Wall -Wextra -Werror -o hslice src/hslice.c [-ldl]
+ * Build: cc -std=c11 -O3 -Wall -Wextra -Werror -o hslice src/hslice.c
  */
 #include "hslice_common.h"
-#include <dlfcn.h>
 
 #define MAX_MATCHES     64
-#define MAX_OUTLINE     512
+#define MAX_OUTLINE     16384
 #define MAX_SLICE_LINES 180
 #define MAX_XREF_LINES  45
 
 enum {
     LANG_NONE = 0,
-    LANG_PY   = 1,
-    LANG_TS   = 2,
-    LANG_RUST = 3,
-    LANG_GO   = 4,
-    LANG_C    = 5,
-    LANG_SH   = 6,
-    LANG_JAVA = 7,
-    LANG_CPP  = 8,
-    LANG_JS   = 9,
-    LANG_TSX  = 10
+    LANG_JAVA = 1,
+    LANG_SCAN = 16 /* LANG_SCAN + ScanLang: covered by scan.h */
 };
-
-/* =========================================================================
- * Minimal Tree-Sitter C ABI Declarations (Runtime `dlopen`, Zero Header Deps)
- * ========================================================================= */
-typedef struct TSTree TSTree;
-typedef struct TSParser TSParser;
-typedef struct TSLanguage TSLanguage;
-
-typedef struct {
-    uint32_t row;
-    uint32_t column;
-} TSPoint;
-
-typedef struct {
-    uint32_t      context[4];
-    const void   *id;
-    const TSTree *tree;
-} TSNode;
-
-typedef struct {
-    bool                 loaded;
-    bool                 tried;
-    void                *core_handle;
-    TSParser *         (*parser_new)(void);
-    void               (*parser_delete)(TSParser *);
-    bool               (*parser_set_language)(TSParser *, const TSLanguage *);
-    TSTree *           (*parser_parse_string)(TSParser *, const TSTree *, const char *, uint32_t);
-    void               (*tree_delete)(TSTree *);
-    TSNode             (*tree_root_node)(const TSTree *);
-    const char *       (*node_type)(TSNode);
-    bool               (*node_is_null)(TSNode);
-    bool               (*node_is_named)(TSNode);
-    uint32_t           (*node_start_byte)(TSNode);
-    uint32_t           (*node_end_byte)(TSNode);
-    TSPoint            (*node_start_point)(TSNode);
-    TSPoint            (*node_end_point)(TSNode);
-    uint32_t           (*node_child_count)(TSNode);
-    TSNode             (*node_child)(TSNode, uint32_t);
-    uint32_t           (*node_named_child_count)(TSNode);
-    TSNode             (*node_named_child)(TSNode, uint32_t);
-    TSNode             (*node_parent)(TSNode);
-    TSNode             (*node_prev_sibling)(TSNode);
-    TSNode             (*node_descendant_for_byte_range)(TSNode, uint32_t, uint32_t);
-    const TSLanguage    *langs[12];
-    bool                 lang_tried[12];
-} TsRuntime;
-
-static TsRuntime g_ts;
-
-static void *dlopen_candidates(const char *const *names) {
-    static const char *const dirs[] = {
-        "",
-        "/usr/lib/",
-        "/usr/local/lib/",
-        "/opt/homebrew/lib/",
-        "/usr/lib/x86_64-linux-gnu/",
-        "/usr/lib/aarch64-linux-gnu/",
-        "/usr/lib64/",
-        NULL
-    };
-    for (int d = 0; dirs[d]; d++) {
-        for (int n = 0; names[n]; n++) {
-            char cand[PATH_MAX];
-            if (dirs[d][0] == '\0') {
-                snprintf(cand, sizeof(cand), "%s", names[n]);
-            } else {
-                snprintf(cand, sizeof(cand), "%s%s", dirs[d], names[n]);
-            }
-            void *h = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
-            if (h) return h;
-        }
-    }
-    return NULL;
-}
-
-static bool ts_runtime_init(void) {
-    if (g_ts.tried) return g_ts.loaded;
-    g_ts.tried = true;
-
-    const char *no_ts = getenv("HEPHAESTUS_NO_TREESITTER");
-    if (no_ts && strcmp(no_ts, "1") == 0) return false;
-
-    static const char *const core_names[] = {
-#if defined(__APPLE__)
-        "libtree-sitter.dylib",
-        "libtree-sitter.0.dylib",
-#else
-        "libtree-sitter.so.0",
-        "libtree-sitter.so",
-#endif
-        NULL
-    };
-    void *h = dlopen_candidates(core_names);
-    if (!h) return false;
-
-#define LOAD_SYM(field, sym_name) do { \
-    *(void **)(&g_ts.field) = dlsym(h, sym_name); \
-    if (!g_ts.field) { dlclose(h); return false; } \
-} while (0)
-
-    LOAD_SYM(parser_new, "ts_parser_new");
-    LOAD_SYM(parser_delete, "ts_parser_delete");
-    LOAD_SYM(parser_set_language, "ts_parser_set_language");
-    LOAD_SYM(parser_parse_string, "ts_parser_parse_string");
-    LOAD_SYM(tree_delete, "ts_tree_delete");
-    LOAD_SYM(tree_root_node, "ts_tree_root_node");
-    LOAD_SYM(node_type, "ts_node_type");
-    LOAD_SYM(node_is_null, "ts_node_is_null");
-    LOAD_SYM(node_is_named, "ts_node_is_named");
-    LOAD_SYM(node_start_byte, "ts_node_start_byte");
-    LOAD_SYM(node_end_byte, "ts_node_end_byte");
-    LOAD_SYM(node_start_point, "ts_node_start_point");
-    LOAD_SYM(node_end_point, "ts_node_end_point");
-    LOAD_SYM(node_child_count, "ts_node_child_count");
-    LOAD_SYM(node_child, "ts_node_child");
-    LOAD_SYM(node_named_child_count, "ts_node_named_child_count");
-    LOAD_SYM(node_named_child, "ts_node_named_child");
-    LOAD_SYM(node_parent, "ts_node_parent");
-    LOAD_SYM(node_prev_sibling, "ts_node_prev_sibling");
-    LOAD_SYM(node_descendant_for_byte_range, "ts_node_descendant_for_byte_range");
-#undef LOAD_SYM
-
-    g_ts.core_handle = h;
-    g_ts.loaded = true;
-    return true;
-}
-
-static const TSLanguage *ts_get_language(uint8_t lang) {
-    if (lang >= 12 || !ts_runtime_init()) return NULL;
-    if (g_ts.lang_tried[lang]) return g_ts.langs[lang];
-    g_ts.lang_tried[lang] = true;
-
-    const char *slug = NULL;
-    const char *fn_name = NULL;
-    switch (lang) {
-        case LANG_C:    slug = "c";          fn_name = "tree_sitter_c"; break;
-        case LANG_CPP:  slug = "cpp";        fn_name = "tree_sitter_cpp"; break;
-        case LANG_PY:   slug = "python";     fn_name = "tree_sitter_python"; break;
-        case LANG_RUST: slug = "rust";       fn_name = "tree_sitter_rust"; break;
-        case LANG_GO:   slug = "go";         fn_name = "tree_sitter_go"; break;
-        case LANG_JS:   slug = "javascript"; fn_name = "tree_sitter_javascript"; break;
-        case LANG_TS:   slug = "typescript"; fn_name = "tree_sitter_typescript"; break;
-        case LANG_TSX:  slug = "tsx";        fn_name = "tree_sitter_tsx"; break;
-        case LANG_SH:   slug = "bash";       fn_name = "tree_sitter_bash"; break;
-        case LANG_JAVA: slug = "java";       fn_name = "tree_sitter_java"; break;
-        default: return NULL;
-    }
-
-    char n0[128], n1[128], n2[128];
-#if defined(__APPLE__)
-    snprintf(n0, sizeof(n0), "libtree-sitter-%s.dylib", slug);
-    snprintf(n1, sizeof(n1), "libtree-sitter-%s.0.dylib", slug);
-    snprintf(n2, sizeof(n2), "tree-sitter-%s.dylib", slug);
-#else
-    snprintf(n0, sizeof(n0), "libtree-sitter-%s.so", slug);
-    snprintf(n1, sizeof(n1), "libtree-sitter-%s.so.0", slug);
-    snprintf(n2, sizeof(n2), "tree-sitter-%s.so", slug);
-#endif
-    const char *const names[] = {n0, n1, n2, NULL};
-    void *gh = dlopen_candidates(names);
-    if (!gh && lang == LANG_TSX) {
-        static const char *const ts_alt[] = {
-#if defined(__APPLE__)
-            "libtree-sitter-typescript.dylib",
-#else
-            "libtree-sitter-typescript.so",
-            "libtree-sitter-typescript.so.0",
-#endif
-            NULL
-        };
-        gh = dlopen_candidates(ts_alt);
-    }
-    if (!gh) return NULL;
-
-    const TSLanguage *(*lang_fn)(void) = NULL;
-    *(void **)(&lang_fn) = dlsym(gh, fn_name);
-    if (!lang_fn) {
-        dlclose(gh);
-        return NULL;
-    }
-    const TSLanguage *lobj = lang_fn();
-    TSParser *probe = g_ts.parser_new();
-    if (!probe || !g_ts.parser_set_language(probe, lobj)) {
-        if (probe) g_ts.parser_delete(probe);
-        dlclose(gh);
-        return NULL;
-    }
-    g_ts.parser_delete(probe);
-    g_ts.langs[lang] = lobj;
-    return lobj;
-}
 
 /* =========================================================================
  * Language Detection & Line Index Utilities
  * ========================================================================= */
 static uint8_t detect_lang_path(const char *path) {
-    const char *slash = strrchr(path, '/');
-    const char *base = slash ? (slash + 1) : path;
-    const char *dot = strrchr(base, '.');
-    if (!dot) return LANG_NONE;
-    if (strcmp(dot, ".py") == 0 || strcmp(dot, ".pyi") == 0) return LANG_PY;
-    if (strcmp(dot, ".ts") == 0 || strcmp(dot, ".mts") == 0) return LANG_TS;
-    if (strcmp(dot, ".tsx") == 0) return LANG_TSX;
-    if (strcmp(dot, ".js") == 0 || strcmp(dot, ".jsx") == 0 || strcmp(dot, ".mjs") == 0) return LANG_JS;
-    if (strcmp(dot, ".rs") == 0) return LANG_RUST;
-    if (strcmp(dot, ".go") == 0) return LANG_GO;
-    if (strcmp(dot, ".c") == 0 || strcmp(dot, ".h") == 0) return LANG_C;
-    if (strcmp(dot, ".cc") == 0 || strcmp(dot, ".cpp") == 0 || strcmp(dot, ".cxx") == 0 ||
-        strcmp(dot, ".hpp") == 0 || strcmp(dot, ".hh") == 0) return LANG_CPP;
-    if (strcmp(dot, ".java") == 0 || strcmp(dot, ".kt") == 0) return LANG_JAVA;
-    if (strcmp(dot, ".sh") == 0 || strcmp(dot, ".bash") == 0 || strcmp(dot, ".zsh") == 0) return LANG_SH;
+    ScanLang lang = scan_lang(path);
+    if (lang != SCAN_NONE) return (uint8_t)(LANG_SCAN + lang);
+    const char *dot = strrchr(path, '.');
+    if (dot && (strcmp(dot, ".cu") == 0 || strcmp(dot, ".cuh") == 0)) return LANG_SCAN + SCAN_C;
+    if (dot && (strcmp(dot, ".java") == 0 || strcmp(dot, ".kt") == 0)) return LANG_JAVA;
     return LANG_NONE;
 }
 
-static uint8_t normalize_lexer_lang(uint8_t lang) {
-    if (lang == LANG_CPP) return LANG_C;
-    if (lang == LANG_JS || lang == LANG_TSX) return LANG_TS;
-    return lang;
-}
-
 static const char *lang_display_name(uint8_t lang) {
-    switch (lang) {
-        case LANG_PY:   return "python";
-        case LANG_TS:   return "typescript";
-        case LANG_TSX:  return "tsx";
-        case LANG_JS:   return "javascript";
-        case LANG_RUST: return "rust";
-        case LANG_GO:   return "go";
-        case LANG_C:    return "c";
-        case LANG_CPP:  return "cpp";
-        case LANG_JAVA: return "java";
-        case LANG_SH:   return "shell";
-        default:        return "text";
+    switch ((int)lang - LANG_SCAN) {
+        case SCAN_PY:   return "python";
+        case SCAN_TS:   return "typescript";
+        case SCAN_TSX:  return "tsx";
+        case SCAN_RS:   return "rust";
+        case SCAN_GO:   return "go";
+        case SCAN_C:    return "c";
+        case SCAN_LEAN: return "lean";
+        case SCAN_SH:   return "shell";
+        default:        return lang == LANG_JAVA ? "java" : "text";
     }
 }
 
@@ -367,303 +147,18 @@ static void compact_signature(const char *s, size_t len, char *out, size_t cap) 
 }
 
 /* =========================================================================
- * Outline / Block Struct & Tree-Sitter CST Slicing Engine
+ * Outline / Block Struct
  * ========================================================================= */
 typedef struct {
-    char     name[192];
+    char     name[256];
     char     sig[240];
     uint32_t start_line;
     uint32_t end_line;
     uint8_t  kind;
 } SymSpan;
 
-static bool is_ts_definition_type(const char *t, uint8_t *out_kind) {
-    if (!t) return false;
-    if (strcmp(t, "function_definition") == 0 ||
-        strcmp(t, "function_declaration") == 0 ||
-        strcmp(t, "function_item") == 0 ||
-        strcmp(t, "generator_function_declaration") == 0) {
-        if (out_kind) *out_kind = SK_FN;
-        return true;
-    }
-    if (strcmp(t, "method_definition") == 0 ||
-        strcmp(t, "method_declaration") == 0 ||
-        strcmp(t, "constructor_declaration") == 0) {
-        if (out_kind) *out_kind = SK_METHOD;
-        return true;
-    }
-    if (strcmp(t, "class_definition") == 0 ||
-        strcmp(t, "class_declaration") == 0 ||
-        strcmp(t, "class_specifier") == 0 ||
-        strcmp(t, "impl_item") == 0) {
-        if (out_kind) *out_kind = SK_CLASS;
-        return true;
-    }
-    if (strcmp(t, "struct_specifier") == 0 ||
-        strcmp(t, "struct_item") == 0 ||
-        strcmp(t, "union_specifier") == 0 ||
-        strcmp(t, "interface_declaration") == 0 ||
-        strcmp(t, "trait_item") == 0) {
-        if (out_kind) *out_kind = SK_STRUCT;
-        return true;
-    }
-    if (strcmp(t, "enum_specifier") == 0 ||
-        strcmp(t, "enum_item") == 0 ||
-        strcmp(t, "enum_declaration") == 0 ||
-        strcmp(t, "type_definition") == 0 ||
-        strcmp(t, "type_alias_declaration") == 0 ||
-        strcmp(t, "type_declaration") == 0 ||
-        strcmp(t, "type_item") == 0) {
-        if (out_kind) *out_kind = SK_TYPE;
-        return true;
-    }
-    if (strcmp(t, "preproc_function_def") == 0 ||
-        strcmp(t, "macro_definition") == 0) {
-        if (out_kind) *out_kind = SK_MACRO;
-        return true;
-    }
-    return false;
-}
-
-static bool ts_extract_ident_recursive(const MappedFile *mf, TSNode n, int depth, char *out, size_t cap) {
-    if (depth > 5 || g_ts.node_is_null(n)) return false;
-    const char *nt = g_ts.node_type(n);
-    if (!nt) return false;
-
-    if (strcmp(nt, "compound_statement") == 0 ||
-        strcmp(nt, "block") == 0 ||
-        strcmp(nt, "statement_block") == 0 ||
-        strcmp(nt, "declaration_list") == 0 ||
-        strcmp(nt, "field_declaration_list") == 0 ||
-        strcmp(nt, "enum_variant_list") == 0 ||
-        strcmp(nt, "parameter_list") == 0 ||
-        strcmp(nt, "formal_parameters") == 0 ||
-        strcmp(nt, "parameters") == 0) {
-        return false;
-    }
-
-    if (strcmp(nt, "identifier") == 0 ||
-        strcmp(nt, "field_identifier") == 0 ||
-        strcmp(nt, "type_identifier") == 0 ||
-        strcmp(nt, "property_identifier") == 0) {
-        uint32_t sb = g_ts.node_start_byte(n);
-        uint32_t eb = g_ts.node_end_byte(n);
-        if (eb > sb && eb <= mf->size && (eb - sb) < cap) {
-            memcpy(out, mf->buf + sb, eb - sb);
-            out[eb - sb] = '\0';
-            return true;
-        }
-    }
-
-    /* For C typedef struct { ... } TypeName; the trailing type_identifier is after field_declaration_list */
-    if (strcmp(nt, "type_definition") == 0) {
-        uint32_t nc = g_ts.node_named_child_count(n);
-        for (uint32_t i = nc; i > 0; i--) {
-            TSNode ch = g_ts.node_named_child(n, i - 1);
-            const char *ct = g_ts.node_type(ch);
-            if (ct && (strcmp(ct, "type_identifier") == 0 || strcmp(ct, "identifier") == 0)) {
-                uint32_t sb = g_ts.node_start_byte(ch);
-                uint32_t eb = g_ts.node_end_byte(ch);
-                if (eb > sb && eb <= mf->size && (eb - sb) < cap) {
-                    memcpy(out, mf->buf + sb, eb - sb);
-                    out[eb - sb] = '\0';
-                    return true;
-                }
-            }
-        }
-    }
-
-    /* For Go method_declaration: skip receiver parameter_list (child 0) to pick field_identifier */
-    uint32_t nc = g_ts.node_named_child_count(n);
-    for (uint32_t i = 0; i < nc; i++) {
-        TSNode ch = g_ts.node_named_child(n, i);
-        if (ts_extract_ident_recursive(mf, ch, depth + 1, out, cap)) return true;
-    }
-    return false;
-}
-
-static void ts_expand_leading_attrs(TSNode n, uint32_t *start_line, uint32_t *end_line) {
-    TSPoint sp = g_ts.node_start_point(n);
-    TSPoint ep = g_ts.node_end_point(n);
-    uint32_t sl = sp.row + 1;
-    uint32_t el = (ep.column == 0 && ep.row > sp.row) ? ep.row : (ep.row + 1);
-
-    TSNode p = g_ts.node_parent(n);
-    if (!g_ts.node_is_null(p)) {
-        const char *pt = g_ts.node_type(p);
-        if (pt && (strcmp(pt, "decorated_definition") == 0 || strcmp(pt, "export_statement") == 0)) {
-            TSPoint psp = g_ts.node_start_point(p);
-            if (psp.row + 1 < sl) sl = psp.row + 1;
-            n = p;
-        }
-    }
-
-    TSNode prev = g_ts.node_prev_sibling(n);
-    while (!g_ts.node_is_null(prev)) {
-        const char *pvt = g_ts.node_type(prev);
-        if (!pvt) break;
-        if (strcmp(pvt, "attribute_item") == 0 ||
-            strcmp(pvt, "decorator") == 0 ||
-            strcmp(pvt, "comment") == 0) {
-            TSPoint pv_ep = g_ts.node_end_point(prev);
-            TSPoint pv_sp = g_ts.node_start_point(prev);
-            if (pv_ep.row + 2 >= sl) {
-                sl = pv_sp.row + 1;
-                prev = g_ts.node_prev_sibling(prev);
-                continue;
-            }
-        }
-        break;
-    }
-    *start_line = sl;
-    *end_line = el;
-}
-
-static void ts_collect_outline_walk(
-    const MappedFile *mf, TSNode n, int depth, SymSpan *out, size_t *count, size_t cap
-) {
-    if (depth > 8 || *count >= cap || g_ts.node_is_null(n)) return;
-    const char *nt = g_ts.node_type(n);
-    uint8_t kind = 0;
-
-    if (nt && strcmp(nt, "lexical_declaration") == 0) {
-        /* Handle TS/JS `const foo = (...) => { ... }` */
-        uint32_t nc = g_ts.node_named_child_count(n);
-        for (uint32_t i = 0; i < nc; i++) {
-            TSNode vd = g_ts.node_named_child(n, i);
-            const char *vdt = g_ts.node_type(vd);
-            if (vdt && strcmp(vdt, "variable_declarator") == 0 && g_ts.node_named_child_count(vd) >= 2) {
-                TSNode val = g_ts.node_named_child(vd, 1);
-                const char *vt = g_ts.node_type(val);
-                if (vt && (strcmp(vt, "arrow_function") == 0 || strcmp(vt, "function_expression") == 0)) {
-                    char nm[192];
-                    if (ts_extract_ident_recursive(mf, vd, 0, nm, sizeof(nm)) && *count < cap) {
-                        uint32_t sl = 1, el = 1;
-                        ts_expand_leading_attrs(n, &sl, &el);
-                        SymSpan *sp = &out[(*count)++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", nm);
-                        const char *ls; size_t ll;
-                        get_line_slice(mf, g_ts.node_start_point(n).row + 1, &ls, &ll);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = sl;
-                        sp->end_line = el;
-                        sp->kind = SK_FN;
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    if (is_ts_definition_type(nt, &kind)) {
-        /* Skip anonymous inline struct inside a C `type_definition` so typedef emits once */
-        TSNode parent = g_ts.node_parent(n);
-        const char *pt = g_ts.node_is_null(parent) ? NULL : g_ts.node_type(parent);
-        bool inside_typedef = (pt && strcmp(pt, "type_definition") == 0);
-
-        if (!inside_typedef) {
-            char nm[192];
-            if (ts_extract_ident_recursive(mf, n, 0, nm, sizeof(nm))) {
-                uint32_t sl = 1, el = 1;
-                ts_expand_leading_attrs(n, &sl, &el);
-                if (el >= sl && *count < cap) {
-                    SymSpan *sp = &out[(*count)++];
-                    snprintf(sp->name, sizeof(sp->name), "%s", nm);
-                    const char *ls; size_t ll;
-                    get_line_slice(mf, g_ts.node_start_point(n).row + 1, &ls, &ll);
-                    compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                    sp->start_line = sl;
-                    sp->end_line = el;
-                    sp->kind = kind;
-                }
-            }
-        }
-
-        /* Recurse into class/impl/struct/trait bodies for methods, not into function bodies */
-        if (kind == SK_CLASS || kind == SK_STRUCT || (nt && strcmp(nt, "type_declaration") == 0)) {
-            uint32_t nc = g_ts.node_named_child_count(n);
-            for (uint32_t i = 0; i < nc; i++) {
-                ts_collect_outline_walk(mf, g_ts.node_named_child(n, i), depth + 1, out, count, cap);
-            }
-        }
-        return;
-    }
-
-    uint32_t nc = g_ts.node_named_child_count(n);
-    for (uint32_t i = 0; i < nc; i++) {
-        ts_collect_outline_walk(mf, g_ts.node_named_child(n, i), depth + 1, out, count, cap);
-    }
-}
-
-static bool ts_extract_file_spans(const MappedFile *mf, uint8_t lang, SymSpan *out, size_t *out_n, size_t cap) {
-    const TSLanguage *tsl = ts_get_language(lang);
-    if (!tsl || mf->size == 0 || mf->size > UINT32_MAX) return false;
-    TSParser *parser = g_ts.parser_new();
-    if (!parser) return false;
-    if (!g_ts.parser_set_language(parser, tsl)) {
-        g_ts.parser_delete(parser);
-        return false;
-    }
-    TSTree *tree = g_ts.parser_parse_string(parser, NULL, mf->buf, (uint32_t)mf->size);
-    if (!tree) {
-        g_ts.parser_delete(parser);
-        return false;
-    }
-    *out_n = 0;
-    TSNode root = g_ts.tree_root_node(tree);
-    ts_collect_outline_walk(mf, root, 0, out, out_n, cap);
-    g_ts.tree_delete(tree);
-    g_ts.parser_delete(parser);
-    return (*out_n > 0);
-}
-
-static bool ts_zoom_enclosing_line(
-    const MappedFile *mf, uint8_t lang, uint32_t target_line,
-    uint32_t *out_start, uint32_t *out_end, char *out_label, size_t lcap
-) {
-    const TSLanguage *tsl = ts_get_language(lang);
-    if (!tsl || target_line < 1 || target_line > mf->n_lines) return false;
-    TSParser *parser = g_ts.parser_new();
-    if (!parser) return false;
-    if (!g_ts.parser_set_language(parser, tsl)) {
-        g_ts.parser_delete(parser);
-        return false;
-    }
-    TSTree *tree = g_ts.parser_parse_string(parser, NULL, mf->buf, (uint32_t)mf->size);
-    if (!tree) {
-        g_ts.parser_delete(parser);
-        return false;
-    }
-
-    uint32_t byte_off = (uint32_t)mf->line_offs[target_line];
-    TSNode root = g_ts.tree_root_node(tree);
-    TSNode cur = g_ts.node_descendant_for_byte_range(root, byte_off, byte_off);
-    bool found = false;
-    while (!g_ts.node_is_null(cur)) {
-        uint8_t kind = 0;
-        const char *nt = g_ts.node_type(cur);
-        if (is_ts_definition_type(nt, &kind)) {
-            uint32_t sl = 1, el = 1;
-            ts_expand_leading_attrs(cur, &sl, &el);
-            if (target_line >= sl && target_line <= el) {
-                *out_start = sl;
-                *out_end = el;
-                char nm[128] = "";
-                (void)ts_extract_ident_recursive(mf, cur, 0, nm, sizeof(nm));
-                snprintf(out_label, lcap, "%s %s", hslice_kind_label(kind), nm[0] ? nm : nt);
-                found = true;
-                break;
-            }
-        }
-        cur = g_ts.node_parent(cur);
-    }
-    g_ts.tree_delete(tree);
-    g_ts.parser_delete(parser);
-    return found;
-}
-
 /* =========================================================================
- * Zero-Dependency C11 Stateful Lexer Slicer (Universal Fallback)
+ * Line lexer for Java and Kotlin
  * ========================================================================= */
 static bool is_ident_start_ch(unsigned char c) {
     return isalpha(c) || c == '_' || c == '$';
@@ -718,123 +213,14 @@ static size_t skip_balanced_inline(const char *s, size_t len, size_t pos, char o
 /*
  * Compute exact symbol end line using stateful comment/string/raw-string/indent tracking.
  */
-static uint32_t lexer_compute_end_line(const MappedFile *mf, uint8_t raw_lang, uint32_t start_line) {
-    uint8_t lang = normalize_lexer_lang(raw_lang);
+static uint32_t lexer_compute_end_line(const MappedFile *mf, uint32_t start_line) {
     if (start_line < 1 || start_line > mf->n_lines) return start_line;
-
-    if (lang == LANG_PY) {
-        const char *l0; size_t len0;
-        get_line_slice(mf, start_line, &l0, &len0);
-        int base_indent = 0;
-        for (size_t i = 0; i < len0; i++) {
-            if (l0[i] == ' ') base_indent++;
-            else if (l0[i] == '\t') base_indent += 4;
-            else break;
-        }
-
-        uint32_t last_code = start_line;
-        int paren_depth = 0;
-        bool saw_colon = false;
-        char triple_q = 0;
-
-        for (uint32_t ln = start_line; ln <= mf->n_lines; ln++) {
-            const char *ls; size_t ll;
-            get_line_slice(mf, ln, &ls, &ll);
-
-            if (triple_q) {
-                last_code = ln;
-                for (size_t i = 0; i < ll; i++) {
-                    if (ls[i] == '\\' && i + 1 < ll) { i++; continue; }
-                    if (i + 2 < ll && ls[i] == triple_q && ls[i + 1] == triple_q && ls[i + 2] == triple_q) {
-                        triple_q = 0;
-                        i += 2;
-                    }
-                }
-                continue;
-            }
-
-            size_t p = 0;
-            int ind = 0;
-            while (p < ll && (ls[p] == ' ' || ls[p] == '\t')) {
-                ind += (ls[p] == '\t') ? 4 : 1;
-                p++;
-            }
-            if (p >= ll) continue; /* blank line */
-            if (ls[p] == '#') {
-                if (ind > base_indent) last_code = ln;
-                continue;
-            }
-
-            if (ln > start_line && saw_colon && paren_depth <= 0 && ind <= base_indent) {
-                break;
-            }
-
-            last_code = ln;
-            for (size_t i = p; i < ll; i++) {
-                char c = ls[i];
-                if (c == '#') break;
-                if ((c == '"' || c == '\'') && i + 2 < ll && ls[i + 1] == c && ls[i + 2] == c) {
-                    char q = c;
-                    i += 3;
-                    bool closed = false;
-                    while (i < ll) {
-                        if (ls[i] == '\\' && i + 1 < ll) { i += 2; continue; }
-                        if (i + 2 < ll && ls[i] == q && ls[i + 1] == q && ls[i + 2] == q) {
-                            i += 2;
-                            closed = true;
-                            break;
-                        }
-                        i++;
-                    }
-                    if (!closed) {
-                        triple_q = q;
-                        break;
-                    }
-                    continue;
-                }
-                if (c == '"' || c == '\'') {
-                    char q = c;
-                    i++;
-                    while (i < ll && ls[i] != q) {
-                        if (ls[i] == '\\' && i + 1 < ll) i += 2;
-                        else i++;
-                    }
-                    continue;
-                }
-                if (c == '(' || c == '[' || c == '{') paren_depth++;
-                else if (c == ')' || c == ']' || c == '}') {
-                    if (paren_depth > 0) paren_depth--;
-                } else if (c == ':' && paren_depth == 0) {
-                    saw_colon = true;
-                }
-            }
-        }
-        return last_code;
-    }
-
-    /* Brace-delimited languages (C, C++, Rust, Go, TS/JS, Java, Shell) */
-    const char *s0; size_t l0;
-    get_line_slice(mf, start_line, &s0, &l0);
-    size_t p0 = skip_ws_inline(s0, l0, 0);
-    if (lang == LANG_C && p0 < l0 && s0[p0] == '#') {
-        uint32_t end_ln = start_line;
-        while (end_ln <= mf->n_lines) {
-            const char *ls; size_t ll;
-            get_line_slice(mf, end_ln, &ls, &ll);
-            while (ll > 0 && (ls[ll - 1] == ' ' || ls[ll - 1] == '\t')) ll--;
-            if (ll > 0 && ls[ll - 1] == '\\' && end_ln < mf->n_lines) end_ln++;
-            else break;
-        }
-        return end_ln;
-    }
 
     int brace_depth = 0;
     int paren_depth = 0;
     bool opened_brace = false;
     bool in_block_comment = false;
-    bool in_backtick = false;
-    size_t rust_raw_hashes = 0;
-    bool in_rust_raw = false;
+    bool in_text = false; /* """ block */
 
     for (uint32_t ln = start_line; ln <= mf->n_lines; ln++) {
         const char *ls; size_t ll;
@@ -843,6 +229,11 @@ static uint32_t lexer_compute_end_line(const MappedFile *mf, uint8_t raw_lang, u
         for (size_t i = 0; i < ll; i++) {
             char c = ls[i];
 
+            if (in_text) {
+                if (c == '\\') i++;
+                else if (c == '"' && i + 2 < ll && ls[i + 1] == '"' && ls[i + 2] == '"') { in_text = false; i += 2; }
+                continue;
+            }
             if (in_block_comment) {
                 if (c == '*' && i + 1 < ll && ls[i + 1] == '/') {
                     in_block_comment = false;
@@ -850,24 +241,8 @@ static uint32_t lexer_compute_end_line(const MappedFile *mf, uint8_t raw_lang, u
                 }
                 continue;
             }
-            if (in_rust_raw) {
-                if (c == '"') {
-                    size_t h = 0;
-                    while (i + 1 + h < ll && ls[i + 1 + h] == '#' && h < rust_raw_hashes) h++;
-                    if (h == rust_raw_hashes) {
-                        in_rust_raw = false;
-                        i += h;
-                    }
-                }
-                continue;
-            }
-            if (in_backtick) {
-                if (lang == LANG_TS && c == '\\' && i + 1 < ll) { i++; continue; }
-                if (c == '`') in_backtick = false;
-                continue;
-            }
 
-            if (lang != LANG_SH && c == '/' && i + 1 < ll) {
+            if (c == '/' && i + 1 < ll) {
                 if (ls[i + 1] == '/') break;
                 if (ls[i + 1] == '*') {
                     in_block_comment = true;
@@ -875,25 +250,12 @@ static uint32_t lexer_compute_end_line(const MappedFile *mf, uint8_t raw_lang, u
                     continue;
                 }
             }
-            if (lang == LANG_SH && c == '#') break;
 
-            if (lang == LANG_RUST && c == 'r' && i + 1 < ll && (ls[i + 1] == '#' || ls[i + 1] == '"')) {
-                size_t h = 0;
-                size_t k = i + 1;
-                while (k < ll && ls[k] == '#') { h++; k++; }
-                if (k < ll && ls[k] == '"') {
-                    in_rust_raw = true;
-                    rust_raw_hashes = h;
-                    i = k;
-                    continue;
-                }
-            }
-
-            if ((lang == LANG_GO || lang == LANG_TS) && c == '`') {
-                in_backtick = true;
+            if (c == '"' && i + 2 < ll && ls[i + 1] == '"' && ls[i + 2] == '"') {
+                in_text = true;
+                i += 2;
                 continue;
             }
-
             if (c == '"') {
                 i++;
                 while (i < ll && ls[i] != '"') {
@@ -904,18 +266,6 @@ static uint32_t lexer_compute_end_line(const MappedFile *mf, uint8_t raw_lang, u
             }
 
             if (c == '\'') {
-                if (lang == LANG_RUST) {
-                    /* Distinguish Rust lifetime `'a` from char literal `'x'` / `'\n'` */
-                    if (i + 2 < ll && ls[i + 1] != '\\' && ls[i + 2] == '\'') {
-                        i += 2;
-                        continue;
-                    }
-                    if (i + 3 < ll && ls[i + 1] == '\\' && ls[i + 3] == '\'') {
-                        i += 3;
-                        continue;
-                    }
-                    continue;
-                }
                 i++;
                 while (i < ll && ls[i] != '\'') {
                     if (ls[i] == '\\' && i + 1 < ll) i += 2;
@@ -954,29 +304,15 @@ static bool is_c_control_kw(const char *w) {
     return false;
 }
 
-static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, SymSpan *out, size_t cap) {
-    uint8_t lang = normalize_lexer_lang(raw_lang);
+static size_t lexer_extract_file_spans(const MappedFile *mf, SymSpan *out, size_t cap) {
     size_t count = 0;
     bool in_block_comment = false;
-    char py_triple = 0;
-    uint32_t attr_start_line = 0;
 
     for (uint32_t ln = 1; ln <= mf->n_lines && count < cap; ln++) {
         const char *ls; size_t ll;
         get_line_slice(mf, ln, &ls, &ll);
 
-        if (lang == LANG_PY && py_triple) {
-            for (size_t i = 0; i < ll; i++) {
-                if (ls[i] == '\\' && i + 1 < ll) { i++; continue; }
-                if (i + 2 < ll && ls[i] == py_triple && ls[i + 1] == py_triple && ls[i + 2] == py_triple) {
-                    py_triple = 0;
-                    i += 2;
-                }
-            }
-            continue;
-        }
-
-        if (lang != LANG_PY && lang != LANG_SH && in_block_comment) {
+        if (in_block_comment) {
             const char *endc = (const char *)memmem(ls, ll, "*/", 2);
             if (!endc) continue;
             size_t adv = (size_t)((endc + 2) - ls);
@@ -992,62 +328,6 @@ static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, S
             p++;
         }
         if (p >= ll) {
-            attr_start_line = 0;
-            continue;
-        }
-
-        if (lang == LANG_PY) {
-            for (size_t i = p; i < ll; i++) {
-                if (ls[i] == '#') break;
-                if ((ls[i] == '"' || ls[i] == '\'') && i + 2 < ll && ls[i + 1] == ls[i] && ls[i + 2] == ls[i]) {
-                    char q = ls[i];
-                    i += 3;
-                    bool closed = false;
-                    while (i < ll) {
-                        if (ls[i] == '\\' && i + 1 < ll) { i += 2; continue; }
-                        if (i + 2 < ll && ls[i] == q && ls[i + 1] == q && ls[i + 2] == q) {
-                            closed = true; i += 2; break;
-                        }
-                        i++;
-                    }
-                    if (!closed) { py_triple = q; break; }
-                }
-            }
-            if (ls[p] == '@') {
-                if (attr_start_line == 0) attr_start_line = ln;
-                continue;
-            }
-            if (ls[p] == '#') continue;
-
-            char w1[64], name[192];
-            size_t n1 = read_ident_tok(ls, ll, p, w1, sizeof(w1));
-            size_t q = p;
-            if (n1 == 5 && strcmp(w1, "async") == 0) {
-                q = skip_ws_inline(ls, ll, p + n1);
-                n1 = read_ident_tok(ls, ll, q, w1, sizeof(w1));
-            }
-            if (n1 == 3 && strcmp(w1, "def") == 0) {
-                q = skip_ws_inline(ls, ll, q + 3);
-                if (read_ident_tok(ls, ll, q, name, sizeof(name)) > 0) {
-                    SymSpan *sp = &out[count++];
-                    snprintf(sp->name, sizeof(sp->name), "%s", name);
-                    compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                    sp->start_line = attr_start_line ? attr_start_line : ln;
-                    sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                    sp->kind = (indent > 0) ? SK_METHOD : SK_FN;
-                }
-            } else if (n1 == 5 && strcmp(w1, "class") == 0) {
-                q = skip_ws_inline(ls, ll, q + 5);
-                if (read_ident_tok(ls, ll, q, name, sizeof(name)) > 0) {
-                    SymSpan *sp = &out[count++];
-                    snprintf(sp->name, sizeof(sp->name), "%s", name);
-                    compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                    sp->start_line = attr_start_line ? attr_start_line : ln;
-                    sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                    sp->kind = SK_CLASS;
-                }
-            }
-            attr_start_line = 0;
             continue;
         }
 
@@ -1057,210 +337,23 @@ static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, S
             continue;
         }
 
-        if (lang == LANG_RUST) {
-            if (ls[p] == '#' && p + 1 < ll && ls[p + 1] == '[') {
-                if (attr_start_line == 0) attr_start_line = ln;
-                continue;
-            }
-            size_t q = p;
-            char kw[64], name[192];
+        {
+            /* `public static final class X`: the keyword follows the modifiers */
+            static const char *const MODS[] = { "public", "private", "protected", "static", "final", "abstract",
+                                                "sealed", "open", "data", "internal" };
             for (;;) {
-                size_t kn = read_ident_tok(ls, ll, q, kw, sizeof(kw));
-                if (!kn) break;
-                if (strcmp(kw, "pub") == 0) {
-                    q = skip_ws_inline(ls, ll, q + kn);
-                    if (q < ll && ls[q] == '(') q = skip_ws_inline(ls, ll, skip_balanced_inline(ls, ll, q, '(', ')'));
-                    continue;
-                }
-                if (strcmp(kw, "async") == 0 || strcmp(kw, "unsafe") == 0 || strcmp(kw, "const") == 0) {
-                    size_t nx = skip_ws_inline(ls, ll, q + kn);
-                    char peek[32];
-                    if (read_ident_tok(ls, ll, nx, peek, sizeof(peek)) > 0 &&
-                        (strcmp(peek, "fn") == 0 || strcmp(peek, "unsafe") == 0 ||
-                         strcmp(peek, "extern") == 0 || strcmp(peek, "trait") == 0 || strcmp(peek, "impl") == 0)) {
-                        q = nx;
-                        continue;
-                    }
-                }
-                if (strcmp(kw, "extern") == 0) {
-                    q = skip_ws_inline(ls, ll, q + kn);
-                    if (q < ll && ls[q] == '"') {
-                        q++;
-                        while (q < ll && ls[q] != '"') q++;
-                        if (q < ll) q++;
-                        q = skip_ws_inline(ls, ll, q);
-                    }
-                    continue;
-                }
-                break;
-            }
-            size_t kn = read_ident_tok(ls, ll, q, kw, sizeof(kw));
-            if (kn > 0) {
-                uint8_t kind = 0;
-                if (strcmp(kw, "fn") == 0) kind = (indent > 0) ? SK_METHOD : SK_FN;
-                else if (strcmp(kw, "struct") == 0 || strcmp(kw, "trait") == 0) kind = SK_STRUCT;
-                else if (strcmp(kw, "enum") == 0 || strcmp(kw, "type") == 0) kind = SK_TYPE;
-                else if (strcmp(kw, "macro_rules") == 0) kind = SK_MACRO;
-                if (kind != 0) {
-                    q = skip_ws_inline(ls, ll, q + kn);
-                    if (kind == SK_MACRO && q < ll && ls[q] == '!') q = skip_ws_inline(ls, ll, q + 1);
-                    if (read_ident_tok(ls, ll, q, name, sizeof(name)) > 0) {
-                        SymSpan *sp = &out[count++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", name);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = attr_start_line ? attr_start_line : ln;
-                        sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                        sp->kind = kind;
-                    }
-                }
-            }
-            attr_start_line = 0;
-            continue;
-        }
-
-        if (lang == LANG_GO) {
-            char kw[64], name[192];
-            size_t kn = read_ident_tok(ls, ll, p, kw, sizeof(kw));
-            if (kn == 4 && strcmp(kw, "func") == 0) {
-                size_t q = skip_ws_inline(ls, ll, p + 4);
-                uint8_t kind = SK_FN;
-                if (q < ll && ls[q] == '(') {
-                    q = skip_ws_inline(ls, ll, skip_balanced_inline(ls, ll, q, '(', ')'));
-                    kind = SK_METHOD;
-                }
-                if (read_ident_tok(ls, ll, q, name, sizeof(name)) > 0) {
-                    SymSpan *sp = &out[count++];
-                    snprintf(sp->name, sizeof(sp->name), "%s", name);
-                    compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                    sp->start_line = ln;
-                    sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                    sp->kind = kind;
-                }
-            } else if (kn == 4 && strcmp(kw, "type") == 0) {
-                size_t q = skip_ws_inline(ls, ll, p + 4);
-                size_t nn = read_ident_tok(ls, ll, q, name, sizeof(name));
-                if (nn > 0) {
-                    size_t r = skip_ws_inline(ls, ll, q + nn);
-                    char tk[32] = "";
-                    (void)read_ident_tok(ls, ll, r, tk, sizeof(tk));
-                    SymSpan *sp = &out[count++];
-                    snprintf(sp->name, sizeof(sp->name), "%s", name);
-                    compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                    sp->start_line = ln;
-                    sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                    sp->kind = (strcmp(tk, "struct") == 0 || strcmp(tk, "interface") == 0) ? SK_STRUCT : SK_TYPE;
-                }
-            }
-            continue;
-        }
-
-        if (lang == LANG_TS) {
-            if (ls[p] == '@') {
-                if (attr_start_line == 0) attr_start_line = ln;
-                continue;
-            }
-            size_t q = p;
-            char kw[64], name[192];
-            for (;;) {
-                size_t kn = read_ident_tok(ls, ll, q, kw, sizeof(kw));
-                if (!kn) break;
-                if (strcmp(kw, "export") == 0 || strcmp(kw, "default") == 0 || strcmp(kw, "declare") == 0 ||
-                    strcmp(kw, "async") == 0 || strcmp(kw, "public") == 0 || strcmp(kw, "private") == 0 ||
-                    strcmp(kw, "protected") == 0 || strcmp(kw, "static") == 0 || strcmp(kw, "abstract") == 0) {
-                    q = skip_ws_inline(ls, ll, q + kn);
-                    continue;
-                }
-                break;
-            }
-            size_t kn = read_ident_tok(ls, ll, q, kw, sizeof(kw));
-            if (kn > 0) {
-                uint8_t kind = 0;
-                if (strcmp(kw, "function") == 0) kind = SK_FN;
-                else if (strcmp(kw, "class") == 0) kind = SK_CLASS;
-                else if (strcmp(kw, "interface") == 0) kind = SK_STRUCT;
-                else if (strcmp(kw, "type") == 0 || strcmp(kw, "enum") == 0) kind = SK_TYPE;
-
-                if (kind != 0) {
-                    q = skip_ws_inline(ls, ll, q + kn);
-                    if (q < ll && ls[q] == '*') q = skip_ws_inline(ls, ll, q + 1);
-                    if (read_ident_tok(ls, ll, q, name, sizeof(name)) > 0) {
-                        SymSpan *sp = &out[count++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", name);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = attr_start_line ? attr_start_line : ln;
-                        sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                        sp->kind = kind;
-                    }
-                } else if (strcmp(kw, "const") == 0 || strcmp(kw, "let") == 0) {
-                    q = skip_ws_inline(ls, ll, q + kn);
-                    if (read_ident_tok(ls, ll, q, name, sizeof(name)) > 0 && memmem(ls + q, ll - q, "=>", 2)) {
-                        SymSpan *sp = &out[count++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", name);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = attr_start_line ? attr_start_line : ln;
-                        sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                        sp->kind = SK_FN;
-                    }
-                } else if (indent > 0 && !is_c_control_kw(kw)) {
-                    size_t nx = skip_ws_inline(ls, ll, q + kn);
-                    if (nx < ll && ls[nx] == '<') nx = skip_ws_inline(ls, ll, skip_balanced_inline(ls, ll, nx, '<', '>'));
-                    if (nx < ll && ls[nx] == '(' && memchr(ls + nx, '{', ll - nx) != NULL) {
-                        SymSpan *sp = &out[count++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", kw);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = attr_start_line ? attr_start_line : ln;
-                        sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                        sp->kind = SK_METHOD;
-                    }
-                }
-            }
-            attr_start_line = 0;
-            continue;
-        }
-
-        if (lang == LANG_C || lang == LANG_JAVA) {
-            if (ls[p] == '#') {
-                size_t q = skip_ws_inline(ls, ll, p + 1);
-                char kw[32], name[192];
-                if (read_ident_tok(ls, ll, q, kw, sizeof(kw)) == 6 && strcmp(kw, "define") == 0) {
-                    q = skip_ws_inline(ls, ll, q + 6);
-                    if (read_ident_tok(ls, ll, q, name, sizeof(name)) >= 2) {
-                        SymSpan *sp = &out[count++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", name);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = ln;
-                        sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
-                        sp->kind = SK_MACRO;
-                    }
-                }
-                continue;
+                char mod[32];
+                size_t mn = read_ident_tok(ls, ll, p, mod, sizeof(mod));
+                bool hit = false;
+                for (size_t m = 0; mn && m < sizeof(MODS) / sizeof(MODS[0]); m++) hit |= strcmp(mod, MODS[m]) == 0;
+                size_t nx = skip_ws_inline(ls, ll, p + mn);
+                if (!hit || nx >= ll || !is_ident_start_ch((unsigned char)ls[nx])) break;
+                p = nx;
             }
 
             char kw[64], name[192];
             size_t kn = read_ident_tok(ls, ll, p, kw, sizeof(kw));
-            if (kn > 0 && strcmp(kw, "typedef") == 0) {
-                uint32_t el = lexer_compute_end_line(mf, raw_lang, ln);
-                const char *es; size_t ell;
-                get_line_slice(mf, el, &es, &ell);
-                while (ell > 0 && (es[ell - 1] == ' ' || es[ell - 1] == '\t' || es[ell - 1] == ';')) ell--;
-                size_t t = ell;
-                while (t > 0 && is_ident_ch((unsigned char)es[t - 1])) t--;
-                if (t < ell && is_ident_start_ch((unsigned char)es[t])) {
-                    size_t nl = ell - t;
-                    if (nl < sizeof(name)) {
-                        memcpy(name, es + t, nl);
-                        name[nl] = '\0';
-                        SymSpan *sp = &out[count++];
-                        snprintf(sp->name, sizeof(sp->name), "%s", name);
-                        compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
-                        sp->start_line = ln;
-                        sp->end_line = el;
-                        sp->kind = SK_TYPE;
-                    }
-                }
-                continue;
-            }
-            if (kn > 0 && (strcmp(kw, "struct") == 0 || strcmp(kw, "class") == 0 || strcmp(kw, "enum") == 0 || strcmp(kw, "interface") == 0)) {
+            if (kn > 0 && (strcmp(kw, "record") == 0 || strcmp(kw, "class") == 0 || strcmp(kw, "enum") == 0 || strcmp(kw, "interface") == 0)) {
                 size_t q = skip_ws_inline(ls, ll, p + kn);
                 size_t nn = read_ident_tok(ls, ll, q, name, sizeof(name));
                 if (nn > 0 && memchr(ls + q + nn, ';', ll - (q + nn)) == NULL) {
@@ -1268,7 +361,7 @@ static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, S
                     snprintf(sp->name, sizeof(sp->name), "%s", name);
                     compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
                     sp->start_line = ln;
-                    sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
+                    sp->end_line = lexer_compute_end_line(mf, ln);
                     sp->kind = (strcmp(kw, "class") == 0) ? SK_CLASS :
                                (strcmp(kw, "enum") == 0 ? SK_TYPE : SK_STRUCT);
                     continue;
@@ -1276,7 +369,7 @@ static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, S
             }
 
             if (indent <= 4) {
-                /* Scan for top-level / class-level C/C++/Java function definition `ret_type fn_name(args) {` */
+                /* Scan for a method or function definition `ret_type fn_name(args) {` */
                 size_t lp = SIZE_MAX;
                 for (size_t i = p; i < ll; i++) {
                     if (ls[i] == '/' && i + 1 < ll && ls[i + 1] == '/') break;
@@ -1311,7 +404,7 @@ static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, S
                                     snprintf(sp->name, sizeof(sp->name), "%s", name);
                                     compact_signature(ls, ll, sp->sig, sizeof(sp->sig));
                                     sp->start_line = ln;
-                                    sp->end_line = lexer_compute_end_line(mf, raw_lang, ln);
+                                    sp->end_line = lexer_compute_end_line(mf, ln);
                                     sp->kind = (indent > 0) ? SK_METHOD : SK_FN;
                                 }
                             }
@@ -1324,12 +417,38 @@ static size_t lexer_extract_file_spans(const MappedFile *mf, uint8_t raw_lang, S
     return count;
 }
 
-static size_t extract_file_spans(const MappedFile *mf, uint8_t lang, SymSpan *out, size_t cap) {
-    size_t n = 0;
-    if (ts_extract_file_spans(mf, lang, out, &n, cap) && n > 0) {
-        return n;
+/* Includes the comments directly above a declaration, at most five lines. */
+static uint32_t leading_comments(const MappedFile *mf, uint8_t lang, uint32_t first) {
+    uint32_t start = first;
+    if (lang == LANG_SCAN + SCAN_LEAN) return start; /* doc comments are already part of it */
+    bool hash = lang == LANG_SCAN + SCAN_PY || lang == LANG_SCAN + SCAN_SH;
+    while (start > 1 && first - start < 5) {
+        const char *ls; size_t ll;
+        get_line_slice(mf, start - 1, &ls, &ll);
+        size_t p = skip_ws_inline(ls, ll, 0);
+        char c = p < ll ? ls[p] : '\0', d = p + 1 < ll ? ls[p + 1] : '\0';
+        if (hash ? (c != '#' || (start == 2 && d == '!')) : !(c == '*' || (c == '/' && (d == '/' || d == '*')))) break;
+        start--;
     }
-    return lexer_extract_file_spans(mf, lang, out, cap);
+    return start;
+}
+
+static size_t extract_file_spans(const MappedFile *mf, uint8_t lang, SymSpan *out, size_t cap) {
+    if (lang == LANG_NONE) lang = (uint8_t)(LANG_SCAN + scan_lang_shebang(mf->buf, mf->size));
+    if (lang < LANG_SCAN) return lexer_extract_file_spans(mf, out, cap);
+    DeclVec ds = {0};
+    scan_decls((ScanLang)(lang - LANG_SCAN), mf->buf, mf->size, &ds);
+    size_t n = 0;
+    for (; n < (size_t)ds.len && n < cap; n++) {
+        const Decl *d = &ds.items[n];
+        snprintf(out[n].name, sizeof(out[n].name), "%s", d->name);
+        snprintf(out[n].sig, sizeof(out[n].sig), "%.*s", (int)sizeof(out[n].sig) - 1, d->sig);
+        out[n].start_line = leading_comments(mf, lang, (uint32_t)d->start_line);
+        out[n].end_line = (uint32_t)d->end_line;
+        out[n].kind = hslice_kind_of(d);
+    }
+    free(ds.items);
+    return n;
 }
 
 /* =========================================================================
@@ -1625,7 +744,10 @@ static size_t query_symbol_candidates(
         const char *sname = oh->pool + sr->name_off;
 
         int32_t sc = -1;
-        if (sr->name_len == slen && strcmp(sname, symbol) == 0) {
+        const char *member = strrchr(sname, '.'); /* `Class.method` asked for as `method` */
+        if (member && strlen(member + 1) == slen && strcmp(member + 1, symbol) == 0) {
+            sc = 960;
+        } else if (sr->name_len == slen && strcmp(sname, symbol) == 0) {
             sc = 1000;
         } else if (sr->name_len == slen && strcasecmp(sname, symbol) == 0) {
             sc = 700;
@@ -1682,7 +804,7 @@ static size_t query_symbol_candidates(
 }
 
 static void refine_span_with_ast(const MappedFile *mf, SliceCand *c) {
-    SymSpan spans[MAX_OUTLINE];
+    static SymSpan spans[MAX_OUTLINE];
     size_t n_spans = extract_file_spans(mf, c->lang, spans, MAX_OUTLINE);
     for (size_t i = 0; i < n_spans; i++) {
         if (strcmp(spans[i].name, c->name) == 0 &&
@@ -1703,7 +825,7 @@ static void refine_span_with_ast(const MappedFile *mf, SliceCand *c) {
         }
     }
     if (c->end_line <= c->start_line) {
-        c->end_line = lexer_compute_end_line(mf, c->lang, c->start_line);
+        c->end_line = lexer_compute_end_line(mf, c->start_line);
     }
 }
 
@@ -1772,16 +894,9 @@ static int cmd_slice_file_line(const char *fpath, uint32_t s_line, uint32_t e_li
     }
 
     /* Stack-trace single-line zoom: locate enclosing AST symbol */
-    uint32_t zs = 0, ze = 0;
-    char zlabel[256];
-    if (ts_zoom_enclosing_line(&mf, lang, s_line, &zs, &ze, zlabel, sizeof(zlabel))) {
-        print_slice_block(&mf, disp, zlabel, zs, ze);
-        close_mapped_file(&mf);
-        return 0;
-    }
-
-    SymSpan spans[MAX_OUTLINE];
-    size_t n_spans = lexer_extract_file_spans(&mf, lang, spans, MAX_OUTLINE);
+    char zlabel[288];
+    static SymSpan spans[MAX_OUTLINE];
+    size_t n_spans = extract_file_spans(&mf, lang, spans, MAX_OUTLINE);
     const SymSpan *best = NULL;
     for (size_t i = 0; i < n_spans; i++) {
         if (s_line >= spans[i].start_line && s_line <= spans[i].end_line) {
@@ -1817,7 +932,7 @@ static int cmd_skeleton(const char *fpath, const char *root) {
         return 1;
     }
     uint8_t lang = detect_lang_path(fpath);
-    SymSpan spans[MAX_OUTLINE];
+    static SymSpan spans[MAX_OUTLINE];
     size_t n = extract_file_spans(&mf, lang, spans, MAX_OUTLINE);
 
     char disp[PATH_MAX];
@@ -2028,7 +1143,7 @@ static int cmd_audit(const char *argv0, const char *target_dir, bool json_out) {
         if (ftok == 0) ftok = 1;
         rel_or_abs_path(fpath, roots[0], relp, sizeof(relp));
 
-        SymSpan spans[MAX_OUTLINE];
+        static SymSpan spans[MAX_OUTLINE];
         size_t n_spans = extract_file_spans(&mf, detect_lang_path(fpath), spans, MAX_OUTLINE);
 
         if (n_spans > 0) {
@@ -2069,7 +1184,7 @@ static int cmd_audit(const char *argv0, const char *target_dir, bool json_out) {
                 const SymRec *sr = &oh.syms[fr->first_sym + k];
                 uint32_t sl = sr->start_line < 1 ? 1 : sr->start_line;
                 uint32_t el = sr->end_line > mf.n_lines ? mf.n_lines : sr->end_line;
-                if (el < sl) el = lexer_compute_end_line(&mf, detect_lang_path(fpath), sl);
+                if (el < sl) el = lexer_compute_end_line(&mf, sl);
                 size_t sb = mf.line_offs[sl];
                 size_t eb = mf.line_offs[el + 1];
                 size_t sbytes = (eb > sb) ? (eb - sb) : 4;
@@ -2154,6 +1269,17 @@ static int cmd_audit(const char *argv0, const char *target_dir, bool json_out) {
     return 0;
 }
 
+/* `Type::method` is stored as `Type.method`; a C++ definition outside its class as `method`. */
+static size_t query_spelled(const OpenHSym *oh, const char *symbol, const char *file_hint, SliceCand *out, size_t cap) {
+    const char *sep = strstr(symbol, "::");
+    if (!sep) return query_symbol_candidates(oh, symbol, file_hint, out, cap);
+    char dotted[256];
+    snprintf(dotted, sizeof(dotted), "%.*s.%s", (int)(sep - symbol > 200 ? 200 : sep - symbol), symbol, sep + 2);
+    size_t n = query_symbol_candidates(oh, dotted, file_hint, out, cap);
+    while ((sep = strstr(symbol, "::")) != NULL) symbol = sep + 2;
+    return n ? n : query_symbol_candidates(oh, symbol, file_hint, out, cap);
+}
+
 /* =========================================================================
  * Mode 5: Primary Symbol Lookup & Slice (`hslice <symbol>` / `hslice -x`)
  * ========================================================================= */
@@ -2172,7 +1298,7 @@ static int cmd_slice_symbol(
     }
 
     SliceCand cands[MAX_MATCHES];
-    size_t n_cands = query_symbol_candidates(&oh, symbol, file_hint, cands, MAX_MATCHES);
+    size_t n_cands = query_spelled(&oh, symbol, file_hint, cands, MAX_MATCHES);
     if (n_cands == 0) {
         /* Full per-file mtime verification in case an existing file gained a new symbol in-place */
         if (is_hsym_stale(&oh, true)) {
@@ -2181,7 +1307,7 @@ static int cmd_slice_symbol(
                 char idx_path[PATH_MAX];
                 hslice_idx_path_for_roots(idx_path, sizeof(idx_path), "hsym", roots, n_roots);
                 if (map_hsym_raw(idx_path, &oh)) {
-                    n_cands = query_symbol_candidates(&oh, symbol, file_hint, cands, MAX_MATCHES);
+                    n_cands = query_spelled(&oh, symbol, file_hint, cands, MAX_MATCHES);
                 }
             }
         }
@@ -2243,6 +1369,7 @@ static int cmd_slice_symbol(
     }
 
     if (include_xref) {
+        for (const char *m; (m = strpbrk(symbol, ".:")) != NULL && m[1];) symbol = m + 1; /* call sites name the method */
         const char *sdir = (xref_dir && xref_dir[0]) ? xref_dir : roots[0];
         emit_bounded_callers(symbol, sdir, primary_abs, primary_s, primary_e);
     }
@@ -2257,7 +1384,7 @@ static void print_help(void) {
            "Usage:\n"
            "  hslice <symbol>                      Extract exact AST function, class, or struct slice\n"
            "  hslice -x <symbol> [dir]             Extract symbol definition + bounded callers/references\n"
-           "  hslice <file>:<line>                 Stack-trace zoom to enclosing AST function/class\n"
+           "  hslice <file>:<line>                 Stack-trace zoom to enclosing function/class\n"
            "  hslice <file>:<start>-<end>          Extract exact line span from file\n"
            "  hslice -s <file>                     Emit compact structural symbol skeleton of file\n"
            "  hslice --audit [dir] [--json]        Compute repository token-savings receipt (-A)\n\n"
