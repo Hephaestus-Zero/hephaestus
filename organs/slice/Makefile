@@ -5,17 +5,10 @@ BUILD_DIR ?= ../../build/bin
 PREFIX    ?= /usr/local
 BINDIR    ?= $(PREFIX)/bin
 
-UNAME_S := $(shell uname -s)
-ifeq ($(UNAME_S),Linux)
-    DL_LIBS := -ldl
-else
-    DL_LIBS :=
-endif
-
 HSLICE_BIN  := $(BUILD_DIR)/hslice
 HFIND_BIN   := $(BUILD_DIR)/hfind
 HSEARCH_BIN := $(BUILD_DIR)/hsearch
-COMMON_HDR  := src/hslice_common.h
+COMMON_HDR  := $(wildcard src/*.h)
 
 .PHONY: all test install clean
 
@@ -25,7 +18,7 @@ $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
 
 $(HSLICE_BIN): src/hslice.c $(COMMON_HDR) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o "$@" src/hslice.c $(LDFLAGS) $(DL_LIBS)
+	$(CC) $(CFLAGS) -o "$@" src/hslice.c $(LDFLAGS)
 
 $(HFIND_BIN): src/hfind.c $(COMMON_HDR) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o "$@" src/hfind.c $(LDFLAGS)

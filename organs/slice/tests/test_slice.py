@@ -349,5 +349,28 @@ class SliceOrganTestCase(unittest.TestCase):
             self.assertIn(key, first)
 
 
+    def test_08_shared_scanners_cover_nested_and_qualified_names(self) -> None:
+        src = self.repo_dir / "src"
+        (src / "frame.rs").write_text(
+            "pub struct Frame;\nimpl Frame {\n    pub fn unpack<'a>(&'a self) -> char {\n        '}'\n    }\n}\n"
+        )
+        (src / "area.cpp").write_text("int W::perim(int b)\n{\n    return b;\n}\n")
+        (src / "deploy.sh").write_text("deploy_all() {\n  cat <<EOF\n}\nEOF\n}\n")
+        (src / "Shop.java").write_text(
+            'public final class Shop {\n    int count() {\n        String s = """\n            }\n            """;\n'
+            "        return 1;\n    }\n}\n"
+        )
+        for query, want in (
+            ("unpack", "src/frame.rs:3-5 [method Frame.unpack]"),
+            ("Frame::unpack", "src/frame.rs:3-5 [method Frame.unpack]"),
+            ("W::perim", "src/area.cpp:1-4 [fn perim]"),
+            ("deploy_all", "src/deploy.sh:1-5 [fn deploy_all]"),
+            ("Shop", "src/Shop.java:1-8 [class Shop]"),
+        ):
+            res = self._run(self.hslice, [query])
+            self.assertIn(want, res.stdout, f"{query}: {res.stdout}{res.stderr}")
+            self.assertEqual(self._run(self.hsearch, [query]).returncode, 0, query)
+
+
 if __name__ == "__main__":
     unittest.main()

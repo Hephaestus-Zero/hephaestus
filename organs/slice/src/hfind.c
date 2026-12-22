@@ -27,13 +27,8 @@
 
 enum {
     LANG_NONE = 0,
-    LANG_PY   = 1,
-    LANG_TS   = 2,
-    LANG_RUST = 3,
-    LANG_GO   = 4,
-    LANG_C    = 5,
-    LANG_SH   = 6,
-    LANG_JAVA = 7
+    LANG_JAVA = 1,
+    LANG_SCAN = 16 /* LANG_SCAN + ScanLang: covered by scan.h */
 };
 
 /* =========================================================================
@@ -155,30 +150,11 @@ static bool is_ignored_file(const char *name, size_t len) {
 }
 
 static uint8_t detect_code_lang(const char *name, size_t len) {
-    const char *dot = strrchr(name, '.');
-    if (!dot || dot == name) return LANG_NONE;
-    size_t elen = len - (size_t)(dot - name);
-    if (elen == 3 && memcmp(dot, ".py", 3) == 0) return LANG_PY;
-    if (elen == 4 && memcmp(dot, ".pyi", 4) == 0) return LANG_PY;
-    if ((elen == 3 && (memcmp(dot, ".ts", 3) == 0 || memcmp(dot, ".js", 3) == 0)) ||
-        (elen == 4 && (memcmp(dot, ".tsx", 4) == 0 || memcmp(dot, ".jsx", 4) == 0 ||
-                       memcmp(dot, ".mjs", 4) == 0 || memcmp(dot, ".cjs", 4) == 0)))
-        return LANG_TS;
-    if (elen == 3 && memcmp(dot, ".rs", 3) == 0) return LANG_RUST;
-    if (elen == 3 && memcmp(dot, ".go", 3) == 0) return LANG_GO;
-    if ((elen == 2 && (memcmp(dot, ".c", 2) == 0 || memcmp(dot, ".h", 2) == 0)) ||
-        (elen == 3 && (memcmp(dot, ".cc", 3) == 0 || memcmp(dot, ".hh", 3) == 0)) ||
-        (elen == 4 && (memcmp(dot, ".cpp", 4) == 0 || memcmp(dot, ".hpp", 4) == 0 ||
-                       memcmp(dot, ".cxx", 4) == 0 || memcmp(dot, ".hxx", 4) == 0 ||
-                       memcmp(dot, ".cuh", 4) == 0)) ||
-        (elen == 3 && memcmp(dot, ".cu", 3) == 0))
-        return LANG_C;
-    if ((elen == 3 && memcmp(dot, ".sh", 3) == 0) ||
-        (elen == 5 && memcmp(dot, ".bash", 5) == 0) ||
-        (elen == 4 && memcmp(dot, ".zsh", 4) == 0))
-        return LANG_SH;
-    if (elen == 5 && memcmp(dot, ".java", 5) == 0) return LANG_JAVA;
-    return LANG_NONE;
+    if (len > 5 && strcmp(name + len - 5, ".java") == 0) return LANG_JAVA;
+    if ((len > 3 && strcmp(name + len - 3, ".cu") == 0) || (len > 4 && strcmp(name + len - 4, ".cuh") == 0))
+        return LANG_SCAN + SCAN_C;
+    ScanLang lang = scan_lang(name);
+    return lang == SCAN_NONE ? LANG_NONE : (uint8_t)(LANG_SCAN + lang);
 }
 
 static inline uint8_t compute_recency_tier(uint64_t mtime_ns, uint64_t now_ns) {
@@ -864,16 +840,23 @@ static void scan_source_buffer(
     EmitSymFn emit = custom_emit ? custom_emit : sb_emit_cb;
     void *ectx = custom_emit ? custom_ctx : (void *)&sb_ctx;
 
-    OpenScope py_stack[16];
-    int n_py = 0;
-    char py_cls[96] = {0};
-    int py_cls_indent = -1;
+    if (lang >= LANG_SCAN) {
+        DeclVec ds = {0};
+        scan_decls((ScanLang)(lang - LANG_SCAN), buf, sz, &ds);
+        for (int i = 0; i < ds.len; i++) {
+            const Decl *d = &ds.items[i];
+            emit(ectx, d->name, strlen(d->name), d->sig, strlen(d->sig),
+                 (uint32_t)d->start_line, (uint32_t)d->end_line, hslice_kind_of(d), 1);
+        }
+        free(ds.items);
+        return;
+    }
 
     OpenScope br_stack[24];
     int n_br = 0;
     int brace_depth = 0;
     bool in_block_comment = false;
-    uint8_t py_triple_quote = 0;
+    bool in_text = false; /* """ block */
 
     char impl_type[96] = {0};
     int impl_brace_depth = -1;
@@ -890,7 +873,6 @@ static void scan_source_buffer(
 
     char prev_ret_line[160] = {0};
     uint32_t prev_ret_lineno = 0;
-    uint32_t decorator_start_line = 0;
 
     uint32_t lineno = 0;
     const char *cur = buf;
@@ -911,149 +893,27 @@ static void scan_source_buffer(
         const char *p = cur + i;
         size_t rem = llen - i;
 
-        /* ==================== PYTHON ==================== */
-        if (lang == LANG_PY) {
-            if (py_triple_quote != 0) {
-                char q = (py_triple_quote == 1) ? '\'' : '"';
-                for (size_t k = 0; k + 2 < rem; k++) {
-                    if (p[k] == '\\') { k++; continue; }
-                    if (p[k] == q && p[k + 1] == q && p[k + 2] == q) {
-                        py_triple_quote = 0;
-                        break;
-                    }
-                }
-                cur = nl ? (nl + 1) : end;
-                continue;
-            }
-
-            if (rem > 0 && p[0] != '#') {
-                while (n_py > 0 && indent <= py_stack[n_py - 1].indent && p[0] != '@' &&
-                       !(rem >= 4 && memcmp(p, "elif", 4) == 0) &&
-                       !(rem >= 4 && memcmp(p, "else", 4) == 0) &&
-                       !(rem >= 6 && memcmp(p, "except", 6) == 0) &&
-                       !(rem >= 7 && memcmp(p, "finally", 7) == 0)) {
-                    if (sb && py_stack[n_py - 1].sym_idx < sb->n_syms) {
-                        sb->syms[py_stack[n_py - 1].sym_idx].end_line = lineno - 1;
-                    }
-                    n_py--;
-                }
-                if (py_cls_indent >= 0 && indent <= py_cls_indent && p[0] != '@') {
-                    py_cls[0] = '\0';
-                    py_cls_indent = -1;
-                }
-            }
-
-            for (size_t k = 0; k + 2 < rem; k++) {
-                if (p[k] == '#') break;
-                if (p[k] == '\\') { k++; continue; }
-                if ((p[k] == '\'' && p[k + 1] == '\'' && p[k + 2] == '\'') ||
-                    (p[k] == '"' && p[k + 1] == '"' && p[k + 2] == '"')) {
-                    char q = p[k];
-                    bool closed = false;
-                    for (size_t m = k + 3; m + 2 < rem; m++) {
-                        if (p[m] == '\\') { m++; continue; }
-                        if (p[m] == q && p[m + 1] == q && p[m + 2] == q) {
-                            closed = true;
-                            k = m + 2;
-                            break;
-                        }
-                    }
-                    if (!closed) {
-                        py_triple_quote = (q == '\'') ? 1 : 2;
-                        break;
-                    }
-                }
-            }
-
-            if (rem > 1 && p[0] == '@') {
-                if (decorator_start_line == 0) decorator_start_line = lineno;
-                cur = nl ? (nl + 1) : end;
-                continue;
-            }
-
-            const char *kw = p;
-            if (rem > 6 && memcmp(kw, "async ", 6) == 0) {
-                kw += 6;
-                while (*kw == ' ') kw++;
-            }
-
-            char name[128], sym[160], sig[220];
-            uint32_t s_start = decorator_start_line ? decorator_start_line : lineno;
-
-            if (strncmp(kw, "def ", 4) == 0 && is_ident0((unsigned char)kw[4])) {
-                decorator_start_line = 0;
-                size_t nl_id = read_ident(kw + 4, name, sizeof(name));
-                if (nl_id > 0) {
-                    uint8_t kind = SK_FN;
-                    if (py_cls[0] && indent > py_cls_indent) {
-                        snprintf(sym, sizeof(sym), "%s.%s", py_cls, name);
-                        kind = SK_METHOD;
-                    } else {
-                        snprintf(sym, sizeof(sym), "%s", name);
-                    }
-                    clean_signature(p, rem, sig, sizeof(sig));
-                    uint32_t sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                    emit(ectx, sym, strlen(sym), sig, strlen(sig), s_start, lineno, kind, 1);
-                    if (sb && sid < sb->n_syms && n_py < 16) {
-                        py_stack[n_py].sym_idx = sid;
-                        py_stack[n_py].indent = indent;
-                        n_py++;
-                    }
-                }
-            } else if (strncmp(kw, "class ", 6) == 0 && is_ident0((unsigned char)kw[6])) {
-                decorator_start_line = 0;
-                size_t nl_id = read_ident(kw + 6, name, sizeof(name));
-                if (nl_id > 0) {
-                    clean_signature(p, rem, sig, sizeof(sig));
-                    uint32_t sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                    emit(ectx, name, nl_id, sig, strlen(sig), s_start, lineno, SK_CLASS, 1);
-                    snprintf(py_cls, sizeof(py_cls), "%.95s", name);
-                    py_cls_indent = indent;
-                    if (sb && sid < sb->n_syms && n_py < 16) {
-                        py_stack[n_py].sym_idx = sid;
-                        py_stack[n_py].indent = indent;
-                        n_py++;
-                    }
-                }
-            } else if (rem > 0 && p[0] != '#') {
-                decorator_start_line = 0;
-                if (indent == 0 && isupper((unsigned char)p[0])) {
-                    size_t nl_id = read_ident(p, name, sizeof(name));
-                    if (nl_id >= 3) {
-                        const char *q = p + nl_id;
-                        while (*q == ' ' || *q == '\t') q++;
-                        if (*q == '=' && q[1] != '=') {
-                            clean_signature(p, rem, sig, sizeof(sig));
-                            emit(ectx, name, nl_id, sig, strlen(sig), lineno, lineno, SK_CONST, 0);
-                        }
-                    }
-                }
-            }
-            cur = nl ? (nl + 1) : end;
-            continue;
-        }
-
-        /* ==================== BRACE LANGUAGES ==================== */
         int line_open_braces = 0, line_close_braces = 0;
         int line_paren_delta = 0;
-        bool started_in_comment = in_block_comment;
+        bool started_in_comment = in_block_comment || in_text;
 
         for (size_t k = 0; k < rem; k++) {
             char c = p[k];
             char nx = (k + 1 < rem) ? p[k + 1] : '\0';
+            if (in_text) {
+                if (c == '\\') k++;
+                else if (c == '"' && nx == '"' && k + 2 < rem && p[k + 2] == '"') { in_text = false; k += 2; }
+                continue;
+            }
+            if (c == '"' && nx == '"' && k + 2 < rem && p[k + 2] == '"' && !in_block_comment) { in_text = true; k += 2; continue; }
             if (in_block_comment) {
                 if (c == '*' && nx == '/') { in_block_comment = false; k++; }
                 continue;
             }
-            if (lang != LANG_SH && c == '/' && nx == '/') break;
-            if (lang == LANG_SH && c == '#') break;
-            if (lang != LANG_SH && c == '/' && nx == '*') { in_block_comment = true; k++; continue; }
-            if (c == '"' || c == '\'' || (lang == LANG_TS && c == '`') || (lang == LANG_GO && c == '`')) {
+            if (c == '/' && nx == '/') break;
+            if (c == '/' && nx == '*') { in_block_comment = true; k++; continue; }
+            if (c == '"' || c == '\'') {
                 char q = c;
-                if (lang == LANG_RUST && q == '\'') {
-                    if (!(k + 2 < rem && (p[k + 2] == '\'' || (p[k + 1] == '\\' && k + 3 < rem && p[k + 3] == '\''))))
-                        continue;
-                }
                 k++;
                 while (k < rem) {
                     if (p[k] == '\\') { k += 2; continue; }
@@ -1096,226 +956,8 @@ static void scan_source_buffer(
             bool matched = false;
             char opened_class[160] = {0};
 
-            if (lang == LANG_RUST) {
-                const char *s = p;
-                if (strncmp(s, "#[", 2) == 0) {
-                    if (decorator_start_line == 0) decorator_start_line = lineno;
-                } else {
-                    uint32_t s_start = decorator_start_line ? decorator_start_line : lineno;
-                    decorator_start_line = 0;
-
-                    if (strncmp(s, "pub", 3) == 0 && (s[3] == ' ' || s[3] == '(')) {
-                        s += 3;
-                        if (*s == '(') { while (*s && *s != ')') s++; if (*s == ')') s++; }
-                        while (*s == ' ') s++;
-                    }
-                    while (strncmp(s, "async ", 6) == 0 || strncmp(s, "unsafe ", 7) == 0 ||
-                           strncmp(s, "const ", 6) == 0 || strncmp(s, "extern ", 7) == 0) {
-                        if (strncmp(s, "extern ", 7) == 0) {
-                            s += 7; while (*s == ' ') s++;
-                            if (*s == '"') { s++; while (*s && *s != '"') s++; if (*s == '"') s++; }
-                        } else {
-                            while (*s && *s != ' ') s++;
-                        }
-                        while (*s == ' ') s++;
-                    }
-
-                    uint8_t kind = 0;
-                    if (strncmp(s, "fn ", 3) == 0) { s += 3; kind = SK_FN; }
-                    else if (strncmp(s, "struct ", 7) == 0) { s += 7; kind = SK_STRUCT; }
-                    else if (strncmp(s, "enum ", 5) == 0) { s += 5; kind = SK_TYPE; }
-                    else if (strncmp(s, "trait ", 6) == 0) { s += 6; kind = SK_CLASS; }
-                    else if (strncmp(s, "type ", 5) == 0) { s += 5; kind = SK_TYPE; }
-                    else if (strncmp(s, "mod ", 4) == 0) { s += 4; kind = SK_TYPE; }
-                    else if (strncmp(s, "macro_rules!", 12) == 0) { s += 12; kind = SK_MACRO; }
-                    else if (strncmp(s, "impl", 4) == 0 && (s[4] == ' ' || s[4] == '<')) {
-                        const char *for_kw = strstr(s, " for ");
-                        const char *tpos = for_kw ? (for_kw + 5) : (s + 4);
-                        if (!for_kw && *tpos == '<') {
-                            int gd = 1; tpos++;
-                            while (*tpos && gd > 0) {
-                                if (*tpos == '<') gd++;
-                                else if (*tpos == '>') gd--;
-                                tpos++;
-                            }
-                        }
-                        while (*tpos == ' ' || *tpos == '&' || *tpos == '\t') tpos++;
-                        if (read_ident(tpos, impl_type, sizeof(impl_type)) > 0 && line_open_braces > 0) {
-                            impl_brace_depth = depth_before;
-                        }
-                    }
-
-                    if (kind != 0) {
-                        while (*s == ' ') s++;
-                        size_t nl_id = read_ident(s, name, sizeof(name));
-                        if (nl_id > 0) {
-                            if (kind == SK_FN && impl_type[0] && depth_before > impl_brace_depth) {
-                                snprintf(sym, sizeof(sym), "%s::%s", impl_type, name);
-                                kind = SK_METHOD;
-                            } else {
-                                snprintf(sym, sizeof(sym), "%s", name);
-                            }
-                            clean_signature(p, rem, sig, sizeof(sig));
-                            matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                            emit(ectx, sym, strlen(sym), sig, strlen(sig), s_start, lineno, kind, 1);
-                            matched = true;
-                        }
-                    }
-                }
-            } else if (lang == LANG_GO) {
-                if (strncmp(p, "func ", 5) == 0) {
-                    const char *s = p + 5;
-                    while (*s == ' ') s++;
-                    char recv[96] = {0};
-                    if (*s == '(') {
-                        s++;
-                        const char *rp = strchr(s, ')');
-                        if (rp) {
-                            const char *t = rp - 1;
-                            while (t > s && (*t == ' ' || *t == ']')) {
-                                if (*t == ']') { while (t > s && *t != '[') t--; }
-                                if (t > s) t--;
-                            }
-                            while (t > s && is_ident((unsigned char)t[-1])) t--;
-                            read_ident(t, recv, sizeof(recv));
-                            s = rp + 1;
-                            while (*s == ' ') s++;
-                        }
-                    }
-                    size_t nl_id = read_ident(s, name, sizeof(name));
-                    if (nl_id > 0) {
-                        uint8_t kind = SK_FN;
-                        if (recv[0]) {
-                            snprintf(sym, sizeof(sym), "%s.%s", recv, name);
-                            kind = SK_METHOD;
-                        } else {
-                            snprintf(sym, sizeof(sym), "%s", name);
-                        }
-                        clean_signature(p, rem, sig, sizeof(sig));
-                        matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                        emit(ectx, sym, strlen(sym), sig, strlen(sig), lineno, lineno, kind, 1);
-                        matched = true;
-                    }
-                } else if (strncmp(p, "type ", 5) == 0) {
-                    const char *s = p + 5;
-                    while (*s == ' ') s++;
-                    size_t nl_id = read_ident(s, name, sizeof(name));
-                    if (nl_id > 0) {
-                        const char *after = s + nl_id;
-                        while (*after == ' ' || *after == '\t') after++;
-                        uint8_t kind = (strncmp(after, "struct", 6) == 0) ? SK_STRUCT :
-                                       (strncmp(after, "interface", 9) == 0 ? SK_CLASS : SK_TYPE);
-                        clean_signature(p, rem, sig, sizeof(sig));
-                        matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                        emit(ectx, name, nl_id, sig, strlen(sig), lineno, lineno, kind, 1);
-                        matched = true;
-                    }
-                }
-            } else if (lang == LANG_TS) {
-                const char *s = p;
-                if (strncmp(s, "export ", 7) == 0) { s += 7; while (*s == ' ') s++; }
-                if (strncmp(s, "default ", 8) == 0) { s += 8; while (*s == ' ') s++; }
-                if (strncmp(s, "declare ", 8) == 0) { s += 8; while (*s == ' ') s++; }
-                if (strncmp(s, "abstract ", 9) == 0) { s += 9; while (*s == ' ') s++; }
-                if (strncmp(s, "async ", 6) == 0) { s += 6; while (*s == ' ') s++; }
-
-                uint8_t kind = 0;
-                if (strncmp(s, "function ", 9) == 0 || strncmp(s, "function*", 9) == 0) {
-                    s += 9; kind = SK_FN;
-                } else if (strncmp(s, "class ", 6) == 0) { s += 6; kind = SK_CLASS; }
-                else if (strncmp(s, "interface ", 10) == 0) { s += 10; kind = SK_TYPE; }
-                else if (strncmp(s, "type ", 5) == 0) { s += 5; kind = SK_TYPE; }
-                else if (strncmp(s, "enum ", 5) == 0) { s += 5; kind = SK_TYPE; }
-                else if ((strncmp(s, "const ", 6) == 0 || strncmp(s, "let ", 4) == 0) && depth_before == 0) {
-                    s += (s[0] == 'c') ? 6 : 4;
-                    while (*s == ' ') s++;
-                    size_t nl_id = read_ident(s, name, sizeof(name));
-                    if (nl_id > 0 && (strstr(s + nl_id, "=>") || strstr(s + nl_id, "function"))) {
-                        clean_signature(p, rem, sig, sizeof(sig));
-                        matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                        emit(ectx, name, nl_id, sig, strlen(sig), lineno, lineno, SK_FN, 1);
-                        matched = true;
-                    }
-                }
-
-                if (!matched && kind != 0) {
-                    while (*s == ' ') s++;
-                    size_t nl_id = read_ident(s, name, sizeof(name));
-                    if (nl_id > 0) {
-                        clean_signature(p, rem, sig, sizeof(sig));
-                        matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                        emit(ectx, name, nl_id, sig, strlen(sig), lineno, lineno, kind, 1);
-                        matched = true;
-                        if (kind == SK_CLASS && line_open_braces > 0) {
-                            snprintf(opened_class, sizeof(opened_class), "%s", name);
-                        }
-                    }
-                } else if (!matched && impl_type[0] && depth_before == impl_brace_depth + 1 && line_open_braces > 0) {
-                    const char *ms = p;
-                    while (strncmp(ms, "public ", 7) == 0 || strncmp(ms, "private ", 8) == 0 ||
-                           strncmp(ms, "protected ", 10) == 0 || strncmp(ms, "static ", 7) == 0 ||
-                           strncmp(ms, "async ", 6) == 0 || strncmp(ms, "get ", 4) == 0 ||
-                           strncmp(ms, "set ", 4) == 0 || strncmp(ms, "readonly ", 9) == 0) {
-                        while (*ms && *ms != ' ') ms++;
-                        while (*ms == ' ') ms++;
-                    }
-                    size_t nl_id = read_ident(ms, name, sizeof(name));
-                    if (nl_id > 0 && !is_ctrl_kw(name)) {
-                        const char *ap = ms + nl_id;
-                        if (*ap == '<') {
-                            int gd = 1; ap++;
-                            while (*ap && gd > 0) { if (*ap == '<') gd++; else if (*ap == '>') gd--; ap++; }
-                        }
-                        while (*ap == ' ') ap++;
-                        if (*ap == '(') {
-                            snprintf(sym, sizeof(sym), "%s.%s", impl_type, name);
-                            clean_signature(p, rem, sig, sizeof(sig));
-                            matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                            emit(ectx, sym, strlen(sym), sig, strlen(sig), lineno, lineno, SK_METHOD, 1);
-                            matched = true;
-                        }
-                    }
-                }
-            } else if (lang == LANG_SH) {
-                const char *s = p;
-                if (strncmp(s, "function ", 9) == 0) {
-                    s += 9;
-                    while (*s == ' ') s++;
-                    size_t nl_id = read_ident(s, name, sizeof(name));
-                    if (nl_id > 0) {
-                        clean_signature(p, rem, sig, sizeof(sig));
-                        matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                        emit(ectx, name, nl_id, sig, strlen(sig), lineno, lineno, SK_FN, 1);
-                        matched = true;
-                    }
-                } else if (is_ident0((unsigned char)*s)) {
-                    size_t nl_id = read_ident(s, name, sizeof(name));
-                    if (nl_id > 0 && !is_ctrl_kw(name)) {
-                        const char *q = s + nl_id;
-                        while (*q == ' ' || *q == '\t') q++;
-                        if (q[0] == '(' && q[1] == ')') {
-                            clean_signature(p, rem, sig, sizeof(sig));
-                            matched_sid = sb ? (uint32_t)sb->n_syms : UINT32_MAX;
-                            emit(ectx, name, nl_id, sig, strlen(sig), lineno, lineno, SK_FN, 1);
-                            matched = true;
-                        }
-                    }
-                }
-            } else if (lang == LANG_C || lang == LANG_JAVA) {
-                if (p[0] == '#') {
-                    const char *s = p + 1;
-                    while (*s == ' ' || *s == '\t') s++;
-                    if (strncmp(s, "define ", 7) == 0) {
-                        s += 7;
-                        while (*s == ' ' || *s == '\t') s++;
-                        size_t nl_id = read_ident(s, name, sizeof(name));
-                        if (nl_id >= 3 && !(nl_id > 2 && strcmp(name + nl_id - 2, "_H") == 0)) {
-                            uint32_t end_ln = lineno;
-                            clean_signature(p, rem, sig, sizeof(sig));
-                            emit(ectx, name, nl_id, sig, strlen(sig), lineno, end_ln, SK_MACRO, 0);
-                        }
-                    }
-                } else if (depth_before <= 2) {
+            {
+                if (depth_before <= 2) {
                     const char *s = p;
                     if (strncmp(s, "template", 8) == 0 && (s[8] == '<' || s[8] == ' ')) {
                         const char *gt = NULL;
@@ -1326,6 +968,14 @@ static void scan_source_buffer(
                             s = gt + 1;
                             while (s < p + rem && *s == ' ') s++;
                         }
+                    }
+                    static const char *const MODS[] = { "public ", "private ", "protected ", "static ", "final ", "abstract ", "sealed " };
+                    for (size_t m = 0; m < sizeof(MODS) / sizeof(MODS[0]); m++) {
+                        size_t mn = strlen(MODS[m]);
+                        if (strncmp(s, MODS[m], mn) != 0) continue;
+                        s += mn;
+                        while (*s == ' ') s++;
+                        m = (size_t)-1; /* modifiers come in any order */
                     }
                     bool is_typedef = false;
                     if (strncmp(s, "typedef ", 8) == 0) {
@@ -1345,7 +995,7 @@ static void scan_source_buffer(
                     }
                     if (strncmp(s, "struct ", 7) == 0 || strncmp(s, "class ", 6) == 0 ||
                         strncmp(s, "enum ", 5) == 0 || strncmp(s, "namespace ", 10) == 0 ||
-                        (lang == LANG_JAVA && strncmp(s, "interface ", 10) == 0)) {
+                        strncmp(s, "interface ", 10) == 0) {
                         uint8_t tk = (s[0] == 's') ? SK_STRUCT : ((s[0] == 'c' || s[0] == 'i') ? SK_CLASS : SK_TYPE);
                         bool is_cls_like = (s[0] == 's' || s[0] == 'c' || s[0] == 'i');
                         while (*s && *s != ' ') s++;
@@ -1396,14 +1046,13 @@ static void scan_source_buffer(
                                     while (pre < id_start && (*pre == ' ' || *pre == '*' || *pre == '&')) pre++;
                                     if (pre < id_start) has_ret_prefix = true;
                                     else if (prev_ret_lineno == lineno - 1 && prev_ret_line[0]) has_ret_prefix = true;
-                                    else if (lang == LANG_C && impl_type[0] && strcmp(base_fn, impl_type) == 0) has_ret_prefix = true;
 
                                     if (has_ret_prefix) {
                                         uint8_t fk = (strchr(sym, ':') != NULL) ? SK_METHOD : SK_FN;
                                         if (fk == SK_FN && impl_type[0] && depth_before == impl_brace_depth + 1) {
                                             char qsym[160];
                                             snprintf(qsym, sizeof(qsym),
-                                                     (lang == LANG_JAVA) ? "%.70s.%.80s" : "%.70s::%.80s",
+                                                     "%.70s.%.80s",
                                                      impl_type, sym);
                                             snprintf(sym, sizeof(sym), "%s", qsym);
                                             fk = SK_METHOD;
@@ -1494,11 +1143,6 @@ static void scan_source_buffer(
         cur = nl ? (nl + 1) : end;
     }
 
-    while (n_py > 0) {
-        if (sb && py_stack[n_py - 1].sym_idx < sb->n_syms)
-            sb->syms[py_stack[n_py - 1].sym_idx].end_line = lineno;
-        n_py--;
-    }
     while (n_br > 0) {
         if (sb && br_stack[n_br - 1].sym_idx < sb->n_syms)
             sb->syms[br_stack[n_br - 1].sym_idx].end_line = lineno;
@@ -2158,6 +1802,9 @@ static int32_t score_path_candidate(
     return score;
 }
 
+/* `Type::method`: the method is the search token, the type only ranks. */
+static const char *g_qualifier = NULL;
+
 static int32_t score_sym_candidate(
     const char *sym_name, size_t nlen, const char *fpath, size_t flen,
     uint8_t kind, uint8_t tier, char **tokens, size_t *tlens, int n_toks,
@@ -2201,6 +1848,7 @@ static int32_t score_sym_candidate(
         }
     }
     if (!any_sym_hit) return -1;
+    if (g_qualifier && hslice_ci_strstr(sym_name, nlen, g_qualifier, strlen(g_qualifier))) score += 400;
 
     const char *fbase = strrchr(fpath, '/');
     fbase = fbase ? (fbase + 1) : fpath;
@@ -3099,6 +2747,19 @@ int main(int argc, char **argv) {
 
     char idx_path[PATH_MAX];
     hslice_idx_path_for_roots(idx_path, sizeof(idx_path), sym_mode ? "hsym" : "hfind", roots, n_roots);
+
+    char qual[256];
+    for (int t = 0; sym_mode && t < n_toks; t++) {
+        const char *tail = tokens[t];
+        for (const char *sep; (sep = strstr(tail, "::")) != NULL; tail = sep + 2) {}
+        size_t ql = (size_t)(tail - tokens[t]);
+        if (ql <= 2 || ql >= sizeof(qual) || !*tail) continue;
+        memcpy(qual, tokens[t], ql - 2);
+        qual[ql - 2] = '\0';
+        g_qualifier = qual;
+        tokens[t] += ql;
+        tlens[t] -= ql;
+    }
 
     struct stat st;
     bool need_build = force_rebuild || (stat(idx_path, &st) != 0);

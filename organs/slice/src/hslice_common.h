@@ -43,11 +43,13 @@
 #define PATH_MAX 4096
 #endif
 
+#include "scan.h"
+
 #define HSLICE_VERSION "0.3.0"
 
 #define HFIND_MAGIC   0x37444E46U /* "FND7" */
 #define HSYM_MAGIC    0x4D595348U /* "HSYM" */
-#define IDX_VERSION   2U
+#define IDX_VERSION   3U
 #define TRIGRAM_SLOTS 16384U
 #define MAX_ROOTS     16
 
@@ -153,6 +155,18 @@ enum {
     SK_MACRO  = 6,
     SK_CONST  = 7
 };
+
+/* Declarations come from the scanners in scan.h; Java and Kotlin are read by the line lexers. */
+static inline uint8_t hslice_kind_of(const Decl *d) {
+    switch (d->kind) {
+        case DK_FN:     return strpbrk(d->name, ".:") ? SK_METHOD : SK_FN;
+        case DK_CLASS:  return SK_CLASS;
+        case DK_STRUCT: return SK_STRUCT;
+        case DK_CONST:  return SK_CONST;
+        case DK_MACRO:  return SK_MACRO;
+        default:        return SK_TYPE;
+    }
+}
 
 static inline const char *hslice_kind_label(uint8_t k) {
     switch (k) {
