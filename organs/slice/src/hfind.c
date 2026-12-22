@@ -951,7 +951,7 @@ static void scan_source_buffer(
         }
 
         if (!started_in_comment && rem > 0) {
-            char name[128], sym[160], sig[220];
+            char name[128], sym[256], sig[220];
             uint32_t matched_sid = UINT32_MAX;
             bool matched = false;
             char opened_class[160] = {0};
